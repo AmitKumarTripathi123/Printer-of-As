@@ -7,11 +7,15 @@ import os
 import sqlite3
 import uuid
 import json
+import hmac
+import hashlib
 import urllib.request
 import urllib.error
+import urllib.parse
 import threading
 import time
 import random
+from collections import OrderedDict
 from io import BytesIO
 from datetime import datetime, timezone
 
@@ -58,6 +62,14 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or os.environ.get("SUPABASE_KEY", "")
 UPI_VPA = os.environ.get("UPI_VPA", "paytm.s4qv31l@pty")
 UPI_NAME = os.environ.get("UPI_NAME", "Ankur Tiwari")
+
+# Meta WhatsApp Cloud API Settings
+WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "").strip()
+WHATSAPP_PHONE_ID = os.environ.get("WHATSAPP_PHONE_ID", "").strip()
+WHATSAPP_VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN", "printer-wa-verify-2026").strip()
+WHATSAPP_APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "").strip()
+WHATSAPP_BOT_NUMBER = "".join(ch for ch in os.environ.get("WHATSAPP_BOT_NUMBER", "") if ch.isdigit())
+WHATSAPP_GRAPH_VERSION = os.environ.get("WHATSAPP_GRAPH_VERSION", "v21.0").strip()
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB
@@ -254,18 +266,22 @@ def price(pages, copies, color, offset=0):
     return round(base + (offset / 100.0), 2)
 
 
+def is_supported_image_ext(filename):
+    return os.path.splitext(filename.lower())[1] in IMAGE_EXTENSIONS
+
+
 def is_pdf_upload(file_storage):
     return file_storage.filename.lower().endswith(".pdf")
 
 
 def is_supported_upload(file_storage):
-    return is_pdf_upload(file_storage) or os.path.splitext(file_storage.filename.lower())[1] in IMAGE_EXTENSIONS
+    return is_pdf_upload(file_storage) or is_supported_image_ext(file_storage.filename)
 
 
-def image_to_pdf(image_file):
-    """Turn an uploaded image (including animated images) into PDF page(s)."""
-    image_file.stream.seek(0)
-    with Image.open(image_file.stream) as image:
+def image_stream_to_pdf(stream):
+    """Turn an image byte stream (including animated images) into PDF page(s)."""
+    stream.seek(0)
+    with Image.open(stream) as image:
         pages = []
         for frame in ImageSequence.Iterator(image):
             # PDFs do not support transparency, so composite it onto white first.
@@ -281,6 +297,11 @@ def image_to_pdf(image_file):
     pages[0].save(output, format="PDF", save_all=True, append_images=pages[1:], resolution=100.0)
     output.seek(0)
     return output
+
+
+def image_to_pdf(image_file):
+    """Turn an uploaded image (including animated images) into PDF page(s)."""
+    return image_stream_to_pdf(image_file.stream)
 
 
 # ---------- Base Page Template ----------
@@ -2136,6 +2157,23 @@ def index():
         <div class="alert-err">{{ error }}</div>
         {% endif %}
 
+        {% if wa_bot_number %}
+        <!-- WhatsApp Quick Print Banner -->
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; padding: 14px 16px; background: rgba(37, 211, 102, 0.08); border: 1px solid rgba(37, 211, 102, 0.28); border-radius: 12px;">
+          <div style="display: flex; align-items: center; gap: 10px; min-width: 210px; flex: 1;">
+            <span style="display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: rgba(37, 211, 102, 0.16); color: #25D366; font-weight: 800; font-size: 16px; flex-shrink: 0;">💬</span>
+            <div>
+              <div style="font-size: 13.5px; font-weight: 700; color: #FFFFFF;">PDF stuck in WhatsApp?</div>
+              <div style="font-size: 12px; color: var(--text-muted);">Just forward your PDF or photo to our WhatsApp bot — no file searching!</div>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+            <button type="button" onclick="openWaQrModal()" style="background: rgba(255,255,255,0.06); color: #E4E4E7; border: 1px solid rgba(255,255,255,0.14); padding: 8px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;">QR</button>
+            <a href="https://wa.me/{{ wa_bot_number }}?text=Print" target="_blank" rel="noopener" style="display: inline-flex; align-items: center; gap: 6px; background: #25D366; color: #052e16; text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 700;">Forward on WhatsApp →</a>
+          </div>
+        </div>
+        {% endif %}
+
         <form method="post" action="/upload" enctype="multipart/form-data" id="upload-form" onsubmit="return handleFormSubmit(event)">
           <!-- Single file picker input (also acts as the form field via FormData) -->
           <input type="file" id="file-picker" accept="application/pdf,image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/heic,image/heif,.pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.heic,.heif" multiple style="display: none;" onchange="handlePickerFiles(this)">
@@ -2214,6 +2252,20 @@ def index():
             We don't store your documents — files are deleted immediately after printing.
           </p>
         </div>
+
+        {% if wa_bot_number %}
+        <!-- WhatsApp QR Modal -->
+        <div id="wa-qr-modal" onclick="if(event.target===this)this.style.display='none'" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.8); backdrop-filter: blur(8px); z-index: 99998; align-items: center; justify-content: center; padding: 20px;">
+          <div style="background: #18181B; border: 1px solid rgba(37,211,102,0.35); border-radius: 16px; padding: 26px; max-width: 340px; width: 100%; text-align: center;">
+            <h3 style="color: #FFFFFF; font-size: 1.15rem; font-weight: 700; margin: 0 0 6px;">Scan &amp; Forward PDF</h3>
+            <p style="color: var(--text-muted); font-size: 12.5px; margin: 0 0 18px;">Open WhatsApp camera or scanner, then forward your PDF or photo to print.</p>
+            <div id="wa-qr-box" style="background: #FFFFFF; padding: 14px; border-radius: 12px; display: inline-block; margin-bottom: 16px;"></div>
+            <div>
+              <button type="button" onclick="document.getElementById('wa-qr-modal').style.display='none'" style="background: rgba(255,255,255,0.08); color: #FFFFFF; border: none; padding: 9px 18px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;">Close</button>
+            </div>
+          </div>
+        </div>
+        {% endif %}
       </div>
 
       <!-- RIGHT: How It Works + Key Benefits -->
@@ -2595,8 +2647,62 @@ def index():
           addFiles(e.dataTransfer.files);
         }
       });
+      let waQrGenerated = false;
+      function openWaQrModal() {
+        const modal = document.getElementById('wa-qr-modal');
+        if (!modal) return;
+        modal.style.display = 'flex';
+        if (!waQrGenerated && typeof QRCode !== 'undefined') {
+          const box = document.getElementById('wa-qr-box');
+          box.innerHTML = '';
+          new QRCode(box, {
+            text: "https://wa.me/{{ wa_bot_number }}?text=Print",
+            width: 196,
+            height: 196,
+            colorDark: "#111113",
+            colorLight: "#FFFFFF"
+          });
+          waQrGenerated = true;
+        }
+      }
     </script>
-    """, cur=CURRENCY, p=PRICE_PER_PAGE, error=request.args.get("error"))
+    """, cur=CURRENCY, p=PRICE_PER_PAGE, error=request.args.get("error"), wa_bot_number=WHATSAPP_BOT_NUMBER)
+
+
+def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, color="bw", duplex=0, notes=""):
+    """Persists a finalized PDF job to SQLite, Supabase DB, and Supabase Storage."""
+    if color not in PRICE_PER_PAGE:
+        color = "bw"
+    copies = max(1, min(20, int(copies)))
+    duplex = 1 if duplex else 0
+
+    offset = calculate_paise_offset(job_id)
+    calculated_amount = price(pages, copies, color, offset)
+    created_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    con = get_db()
+    with con:
+        con.execute(
+            """INSERT INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                job_id, display_name, stored, pages, copies, color,
+                duplex, calculated_amount, "pending_payment",
+                created_iso, notes, "", offset
+            )
+        )
+
+    # Sync with Supabase so Termux / Kiosk listeners know about it
+    supabase_sync_job({
+        "id": job_id, "filename": display_name, "stored": stored,
+        "pages": pages, "copies": copies, "color": color, "duplex": duplex,
+        "amount": calculated_amount, "reserved_paise_offset": offset,
+        "status": "pending_payment", "created": created_iso, "notes": notes
+    })
+
+    # Upload merged PDF to Supabase Cloud Storage for persistent cloud backup
+    supabase_upload_pdf(job_id, path)
+    return calculated_amount
 
 
 @app.post("/upload")
@@ -2673,32 +2779,10 @@ def upload():
         copies = 1
     duplex = 1 if request.form.get("duplex") else 0
 
-    offset = calculate_paise_offset(job_id)
-    calculated_amount = price(pages, copies, color, offset)
-    created_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-    con = get_db()
-    with con:
-        con.execute(
-            """INSERT INTO jobs (id, filename, stored, pages, copies, color, duplex, amount, status, created, notes, utr_number, reserved_paise_offset)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                job_id, display_name, stored, pages, copies, color,
-                duplex, calculated_amount, "pending_payment",
-                created_iso, notes, "", offset
-            )
-        )
-
-    # Sync with Supabase so Termux listener knows about it
-    supabase_sync_job({
-        "id": job_id, "filename": display_name, "stored": stored,
-        "pages": pages, "copies": copies, "color": color, "duplex": duplex,
-        "amount": calculated_amount, "reserved_paise_offset": offset,
-        "status": "pending_payment", "created": created_iso, "notes": notes
-    })
-
-    # Upload merged PDF to Supabase Cloud Storage for persistent cloud backup
-    supabase_upload_pdf(job_id, path)
+    finalize_print_job(
+        job_id, display_name, stored, path, pages,
+        copies=copies, color=color, duplex=duplex, notes=notes
+    )
 
     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
         return jsonify(ok=True, redirect_url=url_for("job", job_id=job_id))
@@ -5044,6 +5128,327 @@ def kiosk_station():
 </body>
 </html>
     """)
+
+
+# ---------- Meta WhatsApp Cloud API Print Bot ----------
+_WA_MSG_LOCK = threading.Lock()
+_WA_PROCESSED_IDS = OrderedDict()
+
+_WA_MIME_TO_EXT = {
+    "application/pdf": ".pdf",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+}
+
+
+def _wa_mark_seen(msg_id):
+    """Deduplicates Meta webhook retries using an in-memory bounded OrderedDict."""
+    if not msg_id:
+        return True
+    with _WA_MSG_LOCK:
+        if msg_id in _WA_PROCESSED_IDS:
+            return False
+        _WA_PROCESSED_IDS[msg_id] = time.time()
+        while len(_WA_PROCESSED_IDS) > 500:
+            _WA_PROCESSED_IDS.popitem(last=False)
+        return True
+
+
+def _wa_verify_signature(raw_body, signature_header):
+    """Verifies X-Hub-Signature-256 when WHATSAPP_APP_SECRET is configured."""
+    if not WHATSAPP_APP_SECRET:
+        return True
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected = hmac.new(
+        WHATSAPP_APP_SECRET.encode("utf-8"),
+        raw_body,
+        hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature_header[7:].strip())
+
+
+def _wa_download_media(media_id):
+    """Fetches temporary CDN URL from Meta Graph API and downloads raw file bytes."""
+    if not WHATSAPP_TOKEN:
+        raise RuntimeError("WHATSAPP_TOKEN is not configured")
+    meta_url = f"https://graph.facebook.com/{WHATSAPP_GRAPH_VERSION}/{urllib.parse.quote(str(media_id))}"
+    meta_req = urllib.request.Request(
+        meta_url,
+        headers={
+            "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+            "User-Agent": "PrinterOfAs/1.0"
+        },
+        method="GET"
+    )
+    with urllib.request.urlopen(meta_req, timeout=15) as resp:
+        meta_info = json.loads(resp.read().decode("utf-8"))
+
+    download_url = meta_info.get("url")
+    if not download_url:
+        raise RuntimeError(f"Meta Graph API returned no media URL for {media_id}")
+
+    dl_req = urllib.request.Request(
+        download_url,
+        headers={
+            "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+            "User-Agent": "PrinterOfAs/1.0"
+        },
+        method="GET"
+    )
+    with urllib.request.urlopen(dl_req, timeout=45) as resp:
+        return resp.read(), (meta_info.get("mime_type") or "").split(";")[0].strip().lower()
+
+
+def _wa_post_message(payload):
+    """Sends a WhatsApp message payload via Meta Cloud API. Returns (ok, error_text)."""
+    if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
+        print("[WHATSAPP] Cannot reply: missing WHATSAPP_TOKEN or WHATSAPP_PHONE_ID")
+        return False, "Missing WhatsApp credentials"
+
+    url = f"https://graph.facebook.com/{WHATSAPP_GRAPH_VERSION}/{WHATSAPP_PHONE_ID}/messages"
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+            "Content-Type": "application/json",
+            "User-Agent": "PrinterOfAs/1.0"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return True, resp.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        print(f"[WHATSAPP API ERROR] HTTP {e.code}: {err_body}")
+        return False, err_body
+    except Exception as e:
+        print(f"[WHATSAPP SEND ERROR] {e}")
+        return False, str(e)
+
+
+def wa_send_text(to_phone, text, preview_url=True):
+    return _wa_post_message({
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to_phone,
+        "type": "text",
+        "text": {
+            "preview_url": bool(preview_url),
+            "body": text
+        }
+    })
+
+
+def wa_send_job_link(to_phone, filename, pages, job_url):
+    """Sends an interactive CTA URL button with automatic plain-text fallback."""
+    bw_est = pages * PRICE_PER_PAGE["bw"]
+    color_est = pages * PRICE_PER_PAGE["color"]
+    body_text = (
+        f"✅ *Ready to Print!*\n\n"
+        f"📄 *File:* {filename}\n"
+        f"📃 *Pages:* {pages} page{'s' if pages != 1 else ''}\n"
+        f"💰 *Rate:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{color_est:.0f} (Color)\n\n"
+        f"Tap below to select copies, B&W/Color & pay via UPI:"
+    )
+
+    ok, _ = _wa_post_message({
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to_phone,
+        "type": "interactive",
+        "interactive": {
+            "type": "cta_url",
+            "body": {"text": body_text},
+            "footer": {"text": "Printer of A's · Auto-deleted after printing"},
+            "action": {
+                "name": "cta_url",
+                "parameters": {
+                    "display_text": "Configure & Pay",
+                    "url": job_url
+                }
+            }
+        }
+    })
+    if not ok:
+        fallback_text = (
+            f"✅ *Ready to Print!*\n\n"
+            f"📄 *File:* {filename} ({pages} page{'s' if pages != 1 else ''})\n"
+            f"💰 *From:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{color_est:.0f} (Color)\n\n"
+            f"👉 *Configure & Pay here:*\n{job_url}"
+        )
+        wa_send_text(to_phone, fallback_text, preview_url=True)
+
+
+def _process_whatsapp_message(msg, contact_name, base_url):
+    """Background worker that ingests WhatsApp PDFs/images and replies with job link."""
+    from_phone = msg.get("from", "")
+    msg_type = msg.get("type", "")
+    if not from_phone:
+        return
+
+    with app.app_context():
+        if msg_type in ("reaction", "ephemeral", "system", "unsupported"):
+            return
+
+        if msg_type not in ("document", "image"):
+            if msg_type == "text":
+                wa_send_text(
+                    from_phone,
+                    f"👋 Welcome to *Printer of A's*!\n\n"
+                    f"Just *forward any PDF or photo* to this chat and I'll reply with your instant print & UPI payment link.\n\n"
+                    f"Or upload via browser: {base_url}",
+                    preview_url=False
+                )
+            else:
+                wa_send_text(
+                    from_phone,
+                    "⚠️ Only *PDF documents* and *photos* (JPG, PNG, WEBP, HEIC) can be printed. Please forward a PDF or photo.",
+                    preview_url=False
+                )
+            return
+
+        media_obj = msg.get(msg_type, {}) or {}
+        media_id = media_obj.get("id")
+        if not media_id:
+            return
+
+        declared_mime = (media_obj.get("mime_type") or "").split(";")[0].strip().lower()
+        orig_name = os.path.basename(media_obj.get("filename") or "")
+        caption = (media_obj.get("caption") or "").strip()
+
+        ext = os.path.splitext(orig_name.lower())[1] if orig_name else _WA_MIME_TO_EXT.get(declared_mime, "")
+        is_pdf = (declared_mime == "application/pdf") or (ext == ".pdf")
+        is_image = declared_mime.startswith("image/") or (ext in IMAGE_EXTENSIONS)
+
+        if not (is_pdf or is_image):
+            wa_send_text(
+                from_phone,
+                f"⚠️ Unsupported file format ({orig_name or declared_mime or 'unknown'}). Please forward a *PDF* or *image (JPG/PNG/HEIC)*.",
+                preview_url=False
+            )
+            return
+
+        job_id = uuid.uuid4().hex[:10]
+        stored = f"{job_id}.pdf"
+        path = os.path.join(UPLOADS, stored)
+
+        try:
+            raw_bytes, fetched_mime = _wa_download_media(media_id)
+            effective_mime = fetched_mime or declared_mime
+            if not orig_name:
+                guess_ext = _WA_MIME_TO_EXT.get(effective_mime, ".pdf" if is_pdf else ".jpg")
+                orig_name = f"WhatsApp_{'Doc' if is_pdf else 'Photo'}_{job_id[:4]}{guess_ext}"
+
+            if effective_mime == "application/pdf" or orig_name.lower().endswith(".pdf"):
+                with open(path, "wb") as f:
+                    f.write(raw_bytes)
+            else:
+                pdf_stream = image_stream_to_pdf(BytesIO(raw_bytes))
+                with open(path, "wb") as f:
+                    f.write(pdf_stream.read())
+
+            pages = len(PdfReader(path).pages)
+            if pages < 1 or pages > MAX_PAGES:
+                if os.path.exists(path):
+                    os.remove(path)
+                wa_send_text(
+                    from_phone,
+                    f"⚠️ Document has {pages} pages, but the limit is 1 to {MAX_PAGES} pages per job.",
+                    preview_url=False
+                )
+                return
+
+            notes_parts = ["Via WhatsApp"]
+            if contact_name:
+                notes_parts.append(f"From {contact_name}")
+            if caption:
+                notes_parts.append(caption)
+            notes = " · ".join(notes_parts)
+
+            finalize_print_job(job_id, orig_name, stored, path, pages, copies=1, color="bw", duplex=0, notes=notes)
+            job_url = f"{base_url}/job/{job_id}"
+            wa_send_job_link(from_phone, orig_name, pages, job_url)
+            print(f"[WHATSAPP BOT] Created job {job_id} ({orig_name}, {pages}p) for {from_phone}")
+        except (OSError, UnidentifiedImageError, ValueError, TypeError) as e:
+            if os.path.exists(path):
+                os.remove(path)
+            print(f"[WHATSAPP BOT FILE ERROR] {e}")
+            wa_send_text(
+                from_phone,
+                "⚠️ Couldn't read that file as a valid PDF or image. Please try forwarding it again.",
+                preview_url=False
+            )
+        except Exception as e:
+            if os.path.exists(path):
+                os.remove(path)
+            print(f"[WHATSAPP BOT ERROR] {e}")
+            wa_send_text(
+                from_phone,
+                "⚠️ Something went wrong processing your file. Please try again or upload directly at " + base_url,
+                preview_url=False
+            )
+
+
+@app.route("/api/whatsapp/webhook", methods=["GET", "POST"])
+def whatsapp_webhook():
+    """Meta WhatsApp Cloud API verification & incoming media webhook."""
+    if request.method == "GET":
+        mode = request.args.get("hub.mode")
+        token = request.args.get("hub.verify_token", "")
+        challenge = request.args.get("hub.challenge", "")
+        if mode == "subscribe":
+            if hmac.compare_digest(token, WHATSAPP_VERIFY_TOKEN):
+                return challenge, 200, {"Content-Type": "text/plain"}
+            return "Forbidden", 403
+        return jsonify(
+            ok=True,
+            service="whatsapp-print-bot",
+            configured=bool(WHATSAPP_TOKEN and WHATSAPP_PHONE_ID),
+            bot_number_set=bool(WHATSAPP_BOT_NUMBER),
+            graph_version=WHATSAPP_GRAPH_VERSION
+        ), 200
+
+    raw_body = request.get_data()
+    if not _wa_verify_signature(raw_body, request.headers.get("X-Hub-Signature-256", "")):
+        print("[WHATSAPP WARN] Invalid X-Hub-Signature-256")
+        return jsonify(ok=False, error="Invalid signature"), 403
+
+    data = request.get_json(silent=True) or {}
+    base_url = get_public_base_url()
+
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {}) or {}
+            contacts = {
+                c.get("wa_id"): (c.get("profile") or {}).get("name", "")
+                for c in value.get("contacts", [])
+                if c.get("wa_id")
+            }
+            for msg in value.get("messages", []):
+                msg_id = msg.get("id", "")
+                if not _wa_mark_seen(msg_id):
+                    continue
+                contact_name = contacts.get(msg.get("from", ""), "")
+                t = threading.Thread(
+                    target=_process_whatsapp_message,
+                    args=(msg, contact_name, base_url),
+                    daemon=True,
+                    name=f"WAJob-{msg_id[:8]}"
+                )
+                t.start()
+
+    return jsonify(ok=True), 200
 
 
 if __name__ == "__main__":
