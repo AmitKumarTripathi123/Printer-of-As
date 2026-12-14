@@ -53,6 +53,7 @@ os.makedirs(UPLOADS, exist_ok=True)
 
 CURRENCY = "₹"
 PRICE_PER_PAGE = {"bw": 2.0, "color": 8.0}
+BW_DUPLEX_PRICE = 1.5
 MAX_PAGES = 100
 PI_TOKEN = os.environ.get("PI_TOKEN", "change-me")
 IMAGE_EXTENSIONS = {".bmp", ".gif", ".heic", ".heif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
@@ -261,8 +262,21 @@ def calculate_paise_offset(job_id):
     return (abs(hash(job_id)) % 10) + 1
 
 
-def price(pages, copies, color, offset=0):
-    base = round(pages * copies * PRICE_PER_PAGE.get(color, 2.0), 2)
+def get_rate(color, duplex=0):
+    """Returns per-page rate; B&W duplex is ₹1.5/page, B&W single-sided is ₹2.0/page."""
+    is_duplex = bool(duplex) and str(duplex).lower() not in ("0", "false", "none", "")
+    if color == "bw" and is_duplex:
+        return BW_DUPLEX_PRICE
+    return PRICE_PER_PAGE.get(color, 2.0)
+
+
+def price(pages, copies, color, duplex=0, offset=0):
+    # Backward compatibility if 4th argument is offset (i.e. > 1)
+    if isinstance(duplex, (int, float)) and duplex > 1 and offset == 0:
+        offset = duplex
+        duplex = 0
+    unit_rate = get_rate(color, duplex)
+    base = round(pages * copies * unit_rate, 2)
     return round(base + (offset / 100.0), 2)
 
 
@@ -2325,7 +2339,7 @@ def index():
               <div class="benefit-check-icon">✓</div>
               <div class="benefit-content">
                 <strong>Affordable Student Rates</strong>
-                <p>Transparent rates from {{ cur }}{{ p['bw'] }}/page with duplex paper savings and real-time total.</p>
+                <p>Transparent rates from {{ cur }}{{ p_duplex_bw }}/page with duplex paper savings and real-time total.</p>
               </div>
             </li>
           </ul>
@@ -2666,7 +2680,7 @@ def index():
         }
       }
     </script>
-    """, cur=CURRENCY, p=PRICE_PER_PAGE, error=request.args.get("error"), wa_bot_number=WHATSAPP_BOT_NUMBER)
+    """, cur=CURRENCY, p=PRICE_PER_PAGE, p_duplex_bw=BW_DUPLEX_PRICE, error=request.args.get("error"), wa_bot_number=WHATSAPP_BOT_NUMBER)
 
 
 def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, color="bw", duplex=0, notes=""):
@@ -2677,7 +2691,7 @@ def finalize_print_job(job_id, display_name, stored, path, pages, copies=1, colo
     duplex = 1 if duplex else 0
 
     offset = calculate_paise_offset(job_id)
-    calculated_amount = price(pages, copies, color, offset)
+    calculated_amount = price(pages, copies, color, duplex=duplex, offset=offset)
     created_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     con = get_db()
@@ -2899,7 +2913,7 @@ def job(job_id):
 
       <label class="checkbox-row" for="opt-duplex">
         <input type="checkbox" name="duplex" value="1" id="opt-duplex" onchange="updateJobPricing()" {% if j['duplex'] %}checked{% endif %}>
-        <span class="checkbox-label-text">Print on both sides (Duplex)</span>
+        <span class="checkbox-label-text">Print on both sides (Duplex &mdash; {{ cur }}{{ p_duplex_bw }}/page for B&amp;W)</span>
       </label>
 
       <table class="data-table">
@@ -3200,7 +3214,8 @@ def job(job_id):
       </div>
       {% endif %}
     </div>
-    """, j=j, cur=CURRENCY, p=PRICE_PER_PAGE, rate=PRICE_PER_PAGE.get(j["color"], 2.0),
+    """, j=j, cur=CURRENCY, p=PRICE_PER_PAGE, p_duplex_bw=BW_DUPLEX_PRICE,
+       rate=get_rate(j["color"], j["duplex"]),
        upi_vpa=UPI_VPA, upi_name=UPI_NAME, cf_session=cf_session)
 
 
@@ -3412,7 +3427,7 @@ def update_options(job_id):
     duplex = 1 if data.get("duplex") else 0
 
     offset = j["reserved_paise_offset"] if "reserved_paise_offset" in j.keys() else calculate_paise_offset(job_id)
-    new_amount = price(j["pages"], copies, color, offset)
+    new_amount = price(j["pages"], copies, color, duplex=duplex, offset=offset)
 
     con = get_db()
     with con:
@@ -3426,7 +3441,7 @@ def update_options(job_id):
             "color": color, "copies": copies, "duplex": duplex, "amount": new_amount
         })
 
-    rate = PRICE_PER_PAGE.get(color, 2.0)
+    rate = get_rate(color, duplex)
 
     # If Cashfree is configured, also fetch new Cashfree session data for the updated amount
     cf_data = {}
@@ -3641,7 +3656,7 @@ def pricing_page():
         <div class="info-card-grid">
           <div class="info-box" style="border-color: rgba(141, 235, 181, 0.3); background: rgba(141, 235, 181, 0.04);">
             <div class="info-box-title">Black & White Print</div>
-            <div class="price-tag-big">₹2.00 <span style="font-size: 14px; font-weight: 500; color: var(--text-muted);">/ page</span></div>
+            <div class="price-tag-big">₹2.00 <span style="font-size: 14px; font-weight: 500; color: var(--text-muted);">/ page (single)</span> · ₹1.50 <span style="font-size: 14px; font-weight: 500; color: var(--text-muted);">/ page (duplex)</span></div>
             <div class="info-box-desc">High-contrast, crystal-clear 1200 DPI monochrome laser print. Perfect for resumes, assignments, exam tickets, notes, and legal documents.</div>
           </div>
 
@@ -3665,9 +3680,14 @@ def pricing_page():
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>Black & White (B/W)</strong></td>
-                  <td>Single or double-sided monochrome document print</td>
+                  <td><strong>Black & White (Single-sided)</strong></td>
+                  <td>Single-sided monochrome document print</td>
                   <td><strong style="color: var(--accent);">₹2.00 / page</strong></td>
+                </tr>
+                <tr>
+                  <td><strong>Black & White (Duplex)</strong></td>
+                  <td>Double-sided monochrome document print</td>
+                  <td><strong style="color: var(--accent);">₹1.50 / page</strong></td>
                 </tr>
                 <tr>
                   <td><strong>Full Colour</strong></td>
@@ -3677,7 +3697,7 @@ def pricing_page():
                 <tr>
                   <td><strong>Duplex Printing</strong></td>
                   <td>Print on both sides of each sheet (saves paper)</td>
-                  <td>Included (per page rate)</td>
+                  <td>₹1.50 / page (B&amp;W) · ₹8.00 / page (Colour)</td>
                 </tr>
                 <tr>
                   <td><strong>Multiple Copies</strong></td>
@@ -3925,7 +3945,7 @@ def terms_page():
         <div class="policy-section">
           <h2>4. Pricing, Payments & Micro-Offsets</h2>
           <ul>
-            <li>All rates (e.g. ₹2.00/page for B/W, ₹8.00/page for Colour) are clearly displayed before confirmation.</li>
+            <li>All rates (e.g. ₹2.00/page for B/W single-sided, ₹1.50/page for B/W duplex, ₹8.00/page for Colour) are clearly displayed before confirmation.</li>
             <li>A micro-offset of 1 to 10 paise (₹0.01 to ₹0.10 max) is applied per transaction to enable unique payment matching across concurrent customers.</li>
             <li>Payments are processed securely via Cashfree Payment Gateway. Orders are queued only after successful receipt of payment.</li>
           </ul>
@@ -5253,12 +5273,14 @@ def wa_send_text(to_phone, text, preview_url=True):
 def wa_send_job_link(to_phone, filename, pages, job_url):
     """Sends an interactive CTA URL button with automatic plain-text fallback."""
     bw_est = pages * PRICE_PER_PAGE["bw"]
+    bw_duplex_est = pages * BW_DUPLEX_PRICE
     color_est = pages * PRICE_PER_PAGE["color"]
+    bw_duplex_str = f"{bw_duplex_est:.2f}".rstrip("0").rstrip(".")
     body_text = (
         f"✅ *Ready to Print!*\n\n"
         f"📄 *File:* {filename}\n"
         f"📃 *Pages:* {pages} page{'s' if pages != 1 else ''}\n"
-        f"💰 *Rate:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{color_est:.0f} (Color)\n\n"
+        f"💰 *Rate:* {CURRENCY}{bw_est:.0f} (B&W) / {CURRENCY}{bw_duplex_str} (B&W Duplex) / {CURRENCY}{color_est:.0f} (Color)\n\n"
         f"Tap below to select copies, B&W/Color & pay via UPI:"
     )
 
